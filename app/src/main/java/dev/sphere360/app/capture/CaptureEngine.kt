@@ -88,7 +88,8 @@ class CaptureEngine(
     private var surface: SurfaceTexture? = null
     private var opened = false
     private var resumed = false
-    private var lock: LockedExposure? = null
+    private var prepared = false
+    private var lastLabelAt = 0L
     private var alignedSince = 0L
     private var frameCounter = 0
     private var openJob: Job? = null
@@ -157,16 +158,11 @@ class CaptureEngine(
         opened = true
         openJob = scope.launch {
             try {
+                camera.configure(settings)
                 camera.open(st)
-                val l = lock
-                if (l == null) {
-                    message = "Measuring light…"
-                    val nl = camera.meterAndLock(settings)
-                    lock = nl
-                    exposureLabel = formatExposure(nl)
-                } else {
-                    camera.relock(l)
-                }
+                if (!prepared) message = "Measuring light…"
+                camera.prepare()          // white balance locked for the whole sphere
+                prepared = true
                 state = EngineState.READY
                 message = ""
             } catch (e: CancellationException) {
@@ -180,11 +176,14 @@ class CaptureEngine(
         }
     }
 
-    private fun formatExposure(l: LockedExposure): String {
-        val t = l.exposureNs / 1e9
-        val shutter = if (t >= 0.3) "%.1fs".format(t) else "1/${(1.0 / t).toInt()}s"
-        val base = if (l.manual) "ISO ${l.iso} · $shutter · locked" else "AE locked"
-        return if (settings.flavorText) base + Flavor.EXPOSURE_SUFFIX else base
+    /** Live preview of the exposure the next photo will get (updates as you point at sky or ground). */
+    private fun refreshExposureLabel() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastLabelAt < 200) return
+        lastLabelAt = now
+        val p = camera.planExposure() ?: return
+        val base = p.label + if (setup?.afAvailable == true && settings.focusMode == dev.sphere360.app.data.FocusMode.AUTO_EACH) " · AF each photo" else ""
+        exposureLabel = if (settings.flavorText) base + Flavor.EXPOSURE_SUFFIX else base
     }
 
     // ------------------------------------------------------------------ per-frame logic
@@ -197,6 +196,7 @@ class CaptureEngine(
         val camAxis = -rwd.col(2)                         // the back camera looks along device -Z
 
         if (state != EngineState.READY && state != EngineState.DONE) return OverlayState(hint = message)
+        if (state == EngineState.READY && !busy) refreshExposureLabel()
         if (startYaw == null) {
             val y0 = Geometry.yawOf(camAxis)
             startYaw = y0
@@ -325,43 +325,52 @@ class CaptureEngine(
         val s = setup ?: return
         busy = true
         val name = "frame_%03d.jpg".format(frameCounter++)
-        if (settings.shutterSound) runCatching { sound.play(MediaActionSound.SHUTTER_CLICK) }
-        camera.capture({ frame ->
-            // camera thread: look up the attitude at the middle of the exposure
-            val tMid = if (s.timestampRealtime) {
-                frame.sensorTimestampNs + frame.exposureNs / 2 + frame.rollingSkewNs / 2
-            } else {
-                frame.startedRealtimeNs + frame.exposureNs / 2
-            }
-            val q = tracker.orientationAt(tMid) ?: tracker.latest
-            val mag = tracker.latestMag
-            scope.launch(Dispatchers.IO) {
-                val ok = runCatching { File(sessionDir, name).writeBytes(frame.jpeg) }.isSuccess
-                withContext(Dispatchers.Main) {
-                    if (ok && q != null) {
-                        if (frames.isEmpty() && mag != null) {
-                            val axis = -mag.toMat().col(2)
-                            var h = Math.toDegrees(atan2(axis.x, axis.y))
-                            if (h < 0) h += 360.0
-                            headingDeg = h
-                        }
-                        frames += FrameMeta(name, target.index, q.w, q.x, q.y, q.z, frame.exposureNs, frame.iso, frame.sensorTimestampNs)
-                        captured += target.index
-                        shotCounter++
-                        persist(SessionStore.STATUS_CAPTURED)
-                        if (captured.size >= totalTargets) state = EngineState.DONE
-                    } else {
-                        message = "Could not save the photo – try again"
-                    }
-                    busy = false
+        scope.launch {
+            try {
+                // autofocus on this view, meter it, capture with the planned ISO/shutter
+                val frame = camera.takePhoto()
+                if (settings.shutterSound) runCatching { sound.play(MediaActionSound.SHUTTER_CLICK) }
+                // look up the attitude at the middle of the exposure
+                val tMid = if (s.timestampRealtime) {
+                    frame.sensorTimestampNs + frame.exposureNs / 2 + frame.rollingSkewNs / 2
+                } else {
+                    frame.startedRealtimeNs + frame.exposureNs / 2
                 }
-            }
-        }, { err ->
-            scope.launch(Dispatchers.Main) {
-                message = err
+                val q = tracker.orientationAt(tMid) ?: tracker.latest
+                val mag = tracker.latestMag
+                val ok = withContext(Dispatchers.IO) { runCatching { File(sessionDir, name).writeBytes(frame.jpeg) }.isSuccess }
+                if (ok && q != null) {
+                    if (frames.isEmpty() && mag != null) {
+                        val axis = -mag.toMat().col(2)
+                        var h = Math.toDegrees(atan2(axis.x, axis.y))
+                        if (h < 0) h += 360.0
+                        headingDeg = h
+                    }
+                    frames += FrameMeta(
+                        name, target.index, q.w, q.x, q.y, q.z, frame.exposureNs, frame.iso, frame.sensorTimestampNs,
+                        frame.focusDiopters
+                    )
+                    captured += target.index
+                    shotCounter++
+                    persist(SessionStore.STATUS_CAPTURED)
+                    if (captured.size >= totalTargets) state = EngineState.DONE
+                } else {
+                    flash("Could not save the photo – try again")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("CaptureEngine", "photo failed", e)
+                flash("Photo failed – aim again (${e.message})")
+            } finally {
                 busy = false
             }
-        })
+        }
+    }
+
+    private fun flash(text: String) {
+        flashText = text
+        flashUntil = SystemClock.elapsedRealtime() + 2500
     }
 
     fun undoLast() {
@@ -390,6 +399,7 @@ class CaptureEngine(
             cy = (s.jpegSize.height - 1) / 2.0,
             k1 = s.k1,
             k2 = s.k2,
+            focalMm = s.focalMm,
             headingDeg = headingDeg,
             deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
             frames = frames.toList(),

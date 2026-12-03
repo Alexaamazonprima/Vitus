@@ -30,11 +30,13 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.sphere360.app.capture.CaptureMode
 import dev.sphere360.app.data.PanoStore
+import dev.sphere360.app.data.SessionStore
 import dev.sphere360.app.data.SettingsRepository
 import dev.sphere360.app.flavor.Flavor
 import dev.sphere360.app.export.Exporter
 import dev.sphere360.app.processing.ProcessingBus
 import dev.sphere360.app.processing.ProcessingService
+import dev.sphere360.app.ui.CaptureCompleteScreen
 import dev.sphere360.app.ui.CaptureScreen
 import dev.sphere360.app.ui.GalleryScreen
 import dev.sphere360.app.ui.HomeScreen
@@ -166,11 +168,34 @@ private fun AppNav(galleryRequest: StateFlow<String?>, consumeGalleryRequest: ()
             val mode = runCatching { CaptureMode.valueOf(e.arguments?.getString("mode") ?: "") }.getOrDefault(CaptureMode.PORTRAIT)
             CaptureScreen(
                 mode = mode,
-                onFinished = { id ->
+                // nothing starts automatically: the next screen lets the user choose
+                onFinished = { id -> nav.navigate("captured/$id") { popUpTo("home") } },
+                onCancel = { nav.popBackStack() },
+            )
+        }
+        composable("captured/{id}") { e ->
+            val id = e.arguments?.getString("id") ?: ""
+            fun home() { if (!nav.popBackStack("home", false)) nav.navigate("home") }
+            CaptureCompleteScreen(
+                sessionId = id,
+                onStitchNow = {
                     ProcessingService.enqueue(ctx, id)
                     nav.navigate("processing/$id") { popUpTo("home") }
                 },
-                onCancel = { nav.popBackStack() },
+                onStitchBackground = {
+                    if (ProcessingService.enqueue(ctx, id)) {
+                        val fun_ = SettingsRepository.get(ctx).current.flavorText
+                        Toast.makeText(
+                            ctx, if (fun_) Flavor.BACKGROUND_TOAST else "Stitching in the background – you'll get a notification",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        home()
+                    } else {
+                        nav.navigate("processing/$id") { popUpTo("home") } // shows the error and "Try again"
+                    }
+                },
+                onLater = { home() },
+                onDiscard = { SessionStore.delete(ctx, id); home() },
             )
         }
         composable("processing/{id}") { e ->

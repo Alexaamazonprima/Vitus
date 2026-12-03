@@ -67,7 +67,7 @@ object Flavor {
     const val TOO_FAST = "Anta baka?! Slow down…"
     const val ALL_DONE = "Congratulations!"
     const val UNDO = "Shitsurei, kamimashita. (Last photo removed.)"
-    const val EXPOSURE_SUFFIX = " · AT Field locked"
+    const val EXPOSURE_SUFFIX = " · MAGI metering"
     /** Prefix for very large turns. */
     const val LOST = "Lost like Hachikuji? "
 
@@ -81,11 +81,17 @@ object Flavor {
         "Fill the sphere, complete Instrumentality. No Third Impact required.",
     )
 
+    // ---- after the last photo
+    const val CAPTURED_TITLE = "Operation Yashima: complete."
+    const val CAPTURED_TEXT = "Misato: “Good work.” Now – build it here, or let NERV handle it in the background?"
+
     // ---- results
     const val DONE_TITLE = "Congratulations!"
     const val DONE_TEXT = "Instrumentality complete – your 360° photo is ready."
     const val DONE_CLAP = "(Everyone is clapping.)"
     const val FAILED_TEXT = "Pattern blue: the stitch didn't survive this one."
+    const val SAFE_MODE_TEXT = "Switching to internal power: safe mode uses less memory and fewer cores."
+    const val BACKGROUND_TOAST = "Stitching in the background. NERV will call you when it's done."
     const val DELETE_TEXT =
         "“Nothing is more disgusting than being loved by a photo you don't love.”\n\n" +
             "It's removed from the app. Copies already saved to your gallery or Google Photos stay."

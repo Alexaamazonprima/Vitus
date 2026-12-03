@@ -16,6 +16,8 @@ data class FrameMeta(
     val exposureNs: Long,
     val iso: Int,
     val timestampNs: Long,
+    /** Lens focus distance (diopters) – used to model focus breathing per frame. */
+    val focusDiopters: Float = 0f,
 )
 
 data class SessionData(
@@ -32,6 +34,8 @@ data class SessionData(
     val cy: Double,
     val k1: Double,
     val k2: Double,
+    /** Physical focal length (mm), 0 if unknown. */
+    val focalMm: Double = 0.0,
     /** Compass heading (degrees, magnetic) of the first frame's optical axis, if a magnetometer was available. */
     val headingDeg: Double?,
     val deviceModel: String,
@@ -44,7 +48,7 @@ data class SessionData(
         put("id", id); put("createdAt", createdAt); put("mode", mode)
         put("sensorOrientation", sensorOrientation)
         put("imageWidth", imageWidth); put("imageHeight", imageHeight)
-        put("fx", fx); put("cx", cx); put("cy", cy); put("k1", k1); put("k2", k2)
+        put("fx", fx); put("cx", cx); put("cy", cy); put("k1", k1); put("k2", k2); put("focalMm", focalMm)
         if (headingDeg != null) put("headingDeg", headingDeg)
         put("deviceModel", deviceModel)
         put("status", status)
@@ -56,6 +60,7 @@ data class SessionData(
                     put("file", f.file); put("target", f.target)
                     put("qw", f.qw); put("qx", f.qx); put("qy", f.qy); put("qz", f.qz)
                     put("exposureNs", f.exposureNs); put("iso", f.iso); put("timestampNs", f.timestampNs)
+                    put("focus", f.focusDiopters.toDouble())
                 })
             }
         })
@@ -69,7 +74,8 @@ data class SessionData(
                 FrameMeta(
                     f.getString("file"), f.getInt("target"),
                     f.getDouble("qw"), f.getDouble("qx"), f.getDouble("qy"), f.getDouble("qz"),
-                    f.getLong("exposureNs"), f.getInt("iso"), f.getLong("timestampNs")
+                    f.getLong("exposureNs"), f.getInt("iso"), f.getLong("timestampNs"),
+                    f.optDouble("focus", 0.0).toFloat()
                 )
             }
             return SessionData(
@@ -81,6 +87,7 @@ data class SessionData(
                 imageHeight = o.getInt("imageHeight"),
                 fx = o.getDouble("fx"), cx = o.getDouble("cx"), cy = o.getDouble("cy"),
                 k1 = o.getDouble("k1"), k2 = o.getDouble("k2"),
+                focalMm = o.optDouble("focalMm", 0.0),
                 headingDeg = if (o.has("headingDeg")) o.getDouble("headingDeg") else null,
                 deviceModel = o.optString("deviceModel", ""),
                 frames = frames,

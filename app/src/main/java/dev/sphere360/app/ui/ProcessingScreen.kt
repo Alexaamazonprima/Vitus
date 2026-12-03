@@ -17,6 +17,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -25,24 +27,53 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import dev.sphere360.app.data.SessionStore
 import dev.sphere360.app.data.SettingsRepository
+import dev.sphere360.app.diag.Diagnostics
 import dev.sphere360.app.flavor.Flavor
 import dev.sphere360.app.processing.ProcessingBus
 import dev.sphere360.app.processing.ProcessingService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
 /** Shown right after capture: live stitching progress with "Finish in the background". */
 @Composable
 fun ProcessingScreen(sessionId: String, onBackground: () -> Unit, onOpen: (panoId: String) -> Unit) {
     val ctx = LocalContext.current
+    val view = LocalView.current
+    val clipboard = LocalClipboardManager.current
     val status by ProcessingBus.status.collectAsState()
-    val mine = status?.takeIf { it.sessionId == sessionId }
+    // the live status, or – if this screen was opened later – what the session file says
+    var stored by remember { mutableStateOf<ProcessingBus.Status?>(null) }
+    LaunchedEffect(sessionId, status) {
+        if (status?.sessionId == sessionId) return@LaunchedEffect
+        stored = withContext(Dispatchers.IO) {
+            SessionStore.load(ctx, sessionId)?.let { s ->
+                when (s.status) {
+                    SessionStore.STATUS_FAILED -> ProcessingBus.Status(sessionId, ProcessingBus.Phase.FAILED, error = s.error)
+                    SessionStore.STATUS_DONE -> ProcessingBus.Status(sessionId, ProcessingBus.Phase.DONE, 1f, panoId = s.panoId)
+                    else -> null
+                }
+            }
+        }
+    }
+    val mine = status?.takeIf { it.sessionId == sessionId } ?: stored
+    var copied by remember { mutableStateOf(false) }
+    // keep the screen on while the user watches (the work itself runs in a service either way)
+    DisposableEffect(view) {
+        view.keepScreenOn = true
+        onDispose { view.keepScreenOn = false }
+    }
     val settings by SettingsRepository.get(ctx).flow.collectAsState()
     var quip by remember { mutableIntStateOf(Random.nextInt(Flavor.loading.size)) }
     LaunchedEffect(settings.flavorText) {
@@ -77,7 +108,21 @@ fun ProcessingScreen(sessionId: String, onBackground: () -> Unit, onOpen: (panoI
                 if (settings.flavorText) Text(Flavor.FAILED_TEXT, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp))
                 Text(mine?.error ?: "", textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
                 Spacer(Modifier.height(24.dp))
-                Button(onClick = { ProcessingService.enqueue(ctx, sessionId) }) { Text("Try again") }
+                Button(
+                    onClick = { ProcessingService.enqueue(ctx, sessionId, safe = true) },
+                    modifier = Modifier.fillMaxWidth().height(52.dp)
+                ) { Text("Retry in safe mode") }
+                Text(
+                    if (settings.flavorText) Flavor.SAFE_MODE_TEXT
+                    else "Safe mode uses less memory and fewer cores (max. 6144 px wide).",
+                    style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 8.dp)
+                )
+                OutlinedButton(onClick = { ProcessingService.enqueue(ctx, sessionId) }) { Text("Try again normally") }
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(Diagnostics.report(ctx)))
+                    copied = true
+                }) { Text(if (copied) "Error report copied" else "Copy error report") }
                 TextButton(onClick = onBackground) { Text("Back to home") }
             }
             ProcessingBus.Phase.CANCELLED -> {

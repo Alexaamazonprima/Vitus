@@ -4,19 +4,45 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-enum class ExposureMode { AUTO_LOW_ISO, MANUAL }
-enum class FocusMode { AUTO_LOCK, HYPERFOCAL, INFINITY }
+/**
+ * AUTO   – every photo is metered on its own; slowest shutter 1/100 s, ISO as low as possible.
+ * LIMITS – same, but the user sets the slowest shutter speed and the highest ISO.
+ * MANUAL – one fixed ISO + shutter for every photo.
+ */
+enum class ExposureMode { AUTO, LIMITS, MANUAL }
+
+/** AUTO_EACH – autofocus before every photo. The other two use one fixed focus distance. */
+enum class FocusMode { AUTO_EACH, HYPERFOCAL, INFINITY }
+
+/** Discrete stops used by the settings sliders. */
+object ExposureStops {
+    val shutterNs: List<Long> = listOf(
+        66_666_667L, 50_000_000L, 40_000_000L, 33_333_333L, 25_000_000L, 20_000_000L, 16_666_667L, 12_500_000L,
+        10_000_000L, 8_000_000L, 6_250_000L, 5_000_000L, 4_000_000L, 3_125_000L, 2_500_000L, 2_000_000L,
+        1_562_500L, 1_250_000L, 1_000_000L, 500_000L, 250_000L,
+    )
+    val iso: List<Int> = listOf(50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 6400)
+
+    fun shutterLabel(ns: Long): String {
+        val s = ns / 1e9
+        return if (s >= 0.3) "%.1f s".format(s) else "1/${Math.round(1.0 / s)} s"
+    }
+
+    fun nearestShutterIndex(ns: Long) = shutterNs.indices.minBy { kotlin.math.abs(shutterNs[it] - ns) }
+    fun nearestIsoIndex(v: Int) = iso.indices.minBy { kotlin.math.abs(iso[it] - v) }
+}
 enum class ResolutionMode { BINNED, FULL }
 
 data class AppSettings(
-    /** AUTO_LOW_ISO: meter once, then pick the lowest ISO that still allows a shutter time <= maxExposureNs. */
-    val exposureMode: ExposureMode = ExposureMode.AUTO_LOW_ISO,
-    /** Longest allowed shutter time. 1/100 s by default (also flicker-free under 50 Hz mains lighting). */
+    val exposureMode: ExposureMode = ExposureMode.AUTO,
+    /** LIMITS mode: slowest allowed shutter (1/100 s default, also flicker-free under 50 Hz mains lighting). */
     val maxExposureNs: Long = 10_000_000L,
+    /** LIMITS mode: highest allowed ISO. */
+    val maxIso: Int = 800,
     val manualExposureNs: Long = 10_000_000L,
     val manualIso: Int = 100,
     val evCompensation: Float = 0f,
-    val focusMode: FocusMode = FocusMode.AUTO_LOCK,
+    val focusMode: FocusMode = FocusMode.AUTO_EACH,
     /** Fraction of every frame shared with its neighbours. */
     val overlap: Float = 0.30f,
     val captureNadir: Boolean = true,
@@ -54,10 +80,15 @@ class SettingsRepository private constructor(ctx: Context) {
         runCatching { enumValueOf<T>(prefs.getString(key, def.name)!!) }.getOrDefault(def)
 
     private fun load(): AppSettings {
+        // v1.1: easter eggs are on by default – switch them on once after updating (still switchable off).
+        if (!prefs.getBoolean("flavorDefaultV2", false)) {
+            prefs.edit().putBoolean("flavorText", true).putBoolean("flavorDefaultV2", true).apply()
+        }
         val d = AppSettings()
         return AppSettings(
             exposureMode = enumPref("exposureMode", d.exposureMode),
             maxExposureNs = prefs.getLong("maxExposureNs", d.maxExposureNs),
+            maxIso = prefs.getInt("maxIso", d.maxIso),
             manualExposureNs = prefs.getLong("manualExposureNs", d.manualExposureNs),
             manualIso = prefs.getInt("manualIso", d.manualIso),
             evCompensation = prefs.getFloat("evCompensation", d.evCompensation),
@@ -83,6 +114,7 @@ class SettingsRepository private constructor(ctx: Context) {
         prefs.edit()
             .putString("exposureMode", s.exposureMode.name)
             .putLong("maxExposureNs", s.maxExposureNs)
+            .putInt("maxIso", s.maxIso)
             .putLong("manualExposureNs", s.manualExposureNs)
             .putInt("manualIso", s.manualIso)
             .putFloat("evCompensation", s.evCompensation)

@@ -28,10 +28,12 @@ import android.view.Surface
 import dev.sphere360.app.data.AppSettings
 import dev.sphere360.app.data.DeviceProfile
 import dev.sphere360.app.data.ExposureMode
+import dev.sphere360.app.data.ExposureStops
 import dev.sphere360.app.data.FocusMode
 import dev.sphere360.app.data.ResolutionMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
@@ -71,16 +73,26 @@ data class CameraSetup(
     val hyperfocalDiopters: Float,
     val aeCompRange: Range<Int>,
     val aeCompStep: Float,
+    /** Autofocus usable (lens can focus and an AF mode exists). */
+    val afAvailable: Boolean,
+    val afContinuous: Boolean,
+    /** Physical focal length in mm (used to model focus breathing). */
+    val focalMm: Double,
+    /** The HAL can encode photos with the exact sRGB curve (lets the stitcher undo it and merge exposures). */
+    val srgbTonemap: Boolean,
     val description: String,
 )
 
-data class LockedExposure(
+/** Exposure the app will use for the next photo, derived from the live AE meter reading. */
+data class ExposurePlan(
     val manual: Boolean,
     val exposureNs: Long,
     val iso: Int,
-    val focusDiopters: Float?,
     val aeCompSteps: Int,
-)
+) {
+    val label: String
+        get() = if (manual) "ISO $iso · ${ExposureStops.shutterLabel(exposureNs)}" else "Auto exposure"
+}
 
 class CapturedFrame(
     val jpeg: ByteArray,
@@ -89,6 +101,8 @@ class CapturedFrame(
     val iso: Int,
     val rollingSkewNs: Long,
     val startedRealtimeNs: Long,
+    /** Lens focus distance in diopters at capture (0 = infinity), if reported. */
+    val focusDiopters: Float,
 )
 
 class CameraController(private val context: Context) {
@@ -107,8 +121,11 @@ class CameraController(private val context: Context) {
 
     @Volatile var lastResult: TotalCaptureResult? = null
         private set
-    @Volatile var locked: LockedExposure? = null
-        private set
+    @Volatile private var settings: AppSettings = AppSettings()
+    /** White balance is locked once at the start so every photo has identical colour. */
+    @Volatile private var awbLocked = false
+    /** Non-null = fixed focus distance (hyperfocal / infinity) instead of autofocus per photo. */
+    @Volatile private var fixedFocus: Float? = null
 
     private val jpegs = ConcurrentHashMap<Long, ByteArray>()
     private val results = ConcurrentHashMap<Long, TotalCaptureResult>()
@@ -211,8 +228,13 @@ class CameraController(private val context: Context) {
             val hMm = focal * focal / (aperture * coc)
             hyper = (1000.0 / hMm).toFloat()
         }
+        val afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        val afCont = afModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        val afAuto = afModes.contains(CameraMetadata.CONTROL_AF_MODE_AUTO)
         val aeComp = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
         val aeStep = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.33f
+        val tmModes = c.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+        val srgb = tmModes.contains(CameraMetadata.TONEMAP_MODE_PRESET_CURVE)
 
         val desc = "cam $id · ${jpeg.width}x${jpeg.height} · f=${"%.0f".format(fx)}px · " +
             "FOV ${"%.1f".format(fovLong)}°x${"%.1f".format(fovShort)}° · " +
@@ -229,7 +251,8 @@ class CameraController(private val context: Context) {
             timestampRealtime = tsSource == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME,
             oisAvailable = ois, zoomRatioSupported = zoom, nrHq = nr, edgeHq = edge, aberrationHq = aberr,
             boostRangeHas100 = boost, hyperfocalDiopters = hyper, aeCompRange = aeComp, aeCompStep = aeStep,
-            description = desc,
+            afAvailable = minFocus > 0f && (afCont || afAuto), afContinuous = afCont, focalMm = focal,
+            srgbTonemap = srgb, description = desc,
         )
     }
 
@@ -240,6 +263,7 @@ class CameraController(private val context: Context) {
         surfaceTexture.setDefaultBufferSize(setup.previewSize.width, setup.previewSize.height)
         val preview = Surface(surfaceTexture)
         previewSurface = preview
+        awbLocked = false
 
         val dev = suspendCancellableCoroutine { cont ->
             manager.openCamera(setup.id, executor, object : CameraDevice.StateCallback() {
@@ -260,15 +284,18 @@ class CameraController(private val context: Context) {
 
         val r = ImageReader.newInstance(setup.jpegSize.width, setup.jpegSize.height, ImageFormat.JPEG, 4)
         r.setOnImageAvailableListener({ ir ->
-            val img = ir.acquireNextImage() ?: return@setOnImageAvailableListener
+            // the reader can be closed (screen left) while a photo is still arriving: never crash the app for it
+            val img = runCatching { ir.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
                 val buf = img.planes[0].buffer
                 val bytes = ByteArray(buf.remaining())
                 buf.get(bytes)
                 jpegs[img.timestamp] = bytes
                 tryDeliver(img.timestamp)
+            } catch (t: Throwable) {
+                Log.w(TAG, "dropped a JPEG: $t")
             } finally {
-                img.close()
+                runCatching { img.close() }
             }
         }, handler)
         reader = r
@@ -294,6 +321,7 @@ class CameraController(private val context: Context) {
         runCatching { reader?.close() }
         runCatching { previewSurface?.release() }
         session = null; device = null; reader = null; previewSurface = null
+        onFrame = null
     }
 
     fun release() {
@@ -309,18 +337,42 @@ class CameraController(private val context: Context) {
         }
     }
 
+    fun configure(s: AppSettings) {
+        settings = s
+        fixedFocus = when (s.focusMode) {
+            FocusMode.AUTO_EACH -> null
+            FocusMode.INFINITY -> 0f
+            FocusMode.HYPERFOCAL -> setup.hyperfocalDiopters
+        }
+    }
+
     private fun startRepeating() {
         val dev = device ?: return
         val s = session ?: return
         val p = previewSurface ?: return
-        val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-        b.addTarget(p)
-        applyCommon(b, still = false)
-        runCatching { s.setRepeatingRequest(b.build(), repeatingCallback, handler) }
-            .onFailure { Log.e(TAG, "repeating failed", it) }
+        runCatching {
+            val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(p)
+            applyCommon(b, still = false, plan = null)
+            s.setRepeatingRequest(b.build(), repeatingCallback, handler)
+        }.onFailure { Log.e(TAG, "repeating failed", it) }
     }
 
-    private fun applyCommon(b: CaptureRequest.Builder, still: Boolean) {
+    /** One-off request with the preview settings plus an AF trigger. */
+    private fun sendAfTrigger(trigger: Int) {
+        val dev = device ?: return
+        val s = session ?: return
+        val p = previewSurface ?: return
+        runCatching {
+            val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(p)
+            applyCommon(b, still = false, plan = null)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger)
+            s.capture(b.build(), repeatingCallback, handler)
+        }.onFailure { Log.e(TAG, "AF trigger failed", it) }
+    }
+
+    private fun applyCommon(b: CaptureRequest.Builder, still: Boolean, plan: ExposurePlan?) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         if (setup.zoomRatioSupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) // main sensor, full field of view
@@ -333,33 +385,33 @@ class CameraController(private val context: Context) {
         }
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
 
-        val l = locked
-        if (l == null) {
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        // Exposure: the preview keeps auto exposure running so the meter follows wherever you point;
+        // a photo uses the plan computed from that reading (or the fixed manual values).
+        val manualPreview = settings.exposureMode == ExposureMode.MANUAL && setup.manualSensor
+        val p = plan ?: if (manualPreview) manualPlan() else null
+        if (p != null && p.manual) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, p.exposureNs)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, max(p.exposureNs, 33_333_333L))
+            if (setup.boostRangeHas100) b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
         } else {
-            if (l.manual) {
-                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, l.exposureNs)
-                b.set(CaptureRequest.SENSOR_SENSITIVITY, l.iso)
-                b.set(CaptureRequest.SENSOR_FRAME_DURATION, max(l.exposureNs, 33_333_333L))
-                if (setup.boostRangeHas100) b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
-            } else {
-                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, l.aeCompSteps)
-                b.set(CaptureRequest.CONTROL_AE_LOCK, true)
-            }
-            // Identical colour for every frame -> seamless blending.
-            b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-            b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
-            // Identical focus for every frame -> identical focal length (no focus breathing between frames).
-            if (l.focusDiopters != null && setup.manualFocus) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, p?.aeCompSteps ?: 0)
+        }
+        // Identical colour for every frame -> seamless blending.
+        b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AWB_LOCK, awbLocked)
+        // Focus: autofocus for every photo, or one fixed distance.
+        val ff = fixedFocus
+        when {
+            ff != null && setup.manualFocus -> {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, l.focusDiopters)
-            } else {
-                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, ff)
             }
+            setup.afContinuous -> b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            setup.afAvailable -> b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            else -> b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
         }
         if (still) {
             b.set(CaptureRequest.JPEG_QUALITY, 97.toByte())
@@ -369,90 +421,127 @@ class CameraController(private val context: Context) {
             if (setup.aberrationHq) {
                 b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
             }
+            if (setup.srgbTonemap) {
+                // A known, invertible curve: the stitcher converts every photo back to linear light, evens out
+                // the different exposures and tone-maps the finished sphere once.
+                b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_PRESET_CURVE)
+                b.set(CaptureRequest.TONEMAP_PRESET_CURVE, CameraMetadata.TONEMAP_PRESET_CURVE_SRGB)
+            }
         }
     }
 
+    private fun manualPlan() = ExposurePlan(
+        true,
+        settings.manualExposureNs.coerceIn(setup.exposureRange.lower, setup.exposureRange.upper),
+        settings.manualIso.coerceIn(setup.isoRange.lower, setup.isoRange.upper), 0
+    )
+
     /**
-     * Lets AE/AF converge on the current view, then freezes exposure, white balance and focus for the whole sphere.
-     * Exposure rule (AUTO_LOW_ISO): keep the metered brightness (ISO x time), use the longest allowed shutter
-     * (default 1/100 s) and therefore the lowest possible ISO; if even base ISO is too bright, shorten the shutter.
+     * Exposure for the next photo from the live meter (AE) reading of the current view:
+     * keep the metered brightness (ISO x time), use the slowest allowed shutter so ISO is as low as possible;
+     * when even the lowest ISO is too bright, the shutter gets faster instead; when the highest allowed ISO
+     * is reached the photo is allowed to be darker (the stitcher's HDR merge lifts it) rather than blurrier.
      */
-    suspend fun meterAndLock(settings: AppSettings): LockedExposure {
-        locked = null
+    fun planExposure(r: CaptureResult? = lastResult): ExposurePlan? {
+        if (!this::setup.isInitialized) return null
+        val st = settings
+        if (setup.manualSensor && st.exposureMode == ExposureMode.MANUAL) return manualPlan()
+        r ?: return null
+        val aeExp = r.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return null
+        val aeIso = r.get(CaptureResult.SENSOR_SENSITIVITY) ?: return null
+        if (!setup.manualSensor) {
+            val steps = (st.evCompensation / setup.aeCompStep).toInt().coerceIn(setup.aeCompRange.lower, setup.aeCompRange.upper)
+            return ExposurePlan(false, aeExp, aeIso, steps)
+        }
+        val boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+        val isoMin = setup.isoRange.lower
+        val isoTop = min(setup.maxAnalogIso, setup.isoRange.upper).coerceAtLeast(isoMin)
+        val isoCap = if (st.exposureMode == ExposureMode.LIMITS) st.maxIso.coerceIn(isoMin, setup.isoRange.upper) else isoTop
+        val slowest = if (st.exposureMode == ExposureMode.LIMITS) st.maxExposureNs else 10_000_000L
+        val expMin = setup.exposureRange.lower
+        val expMax = setup.exposureRange.upper
+        val brightness = aeExp.toDouble() * aeIso * (boost / 100.0) * 2.0.pow(st.evCompensation.toDouble())
+        var t = min(slowest, expMax).toDouble()
+        var iso = brightness / t
+        if (iso < isoMin) {
+            iso = isoMin.toDouble()
+            t = (brightness / isoMin).coerceIn(expMin.toDouble(), max(expMin.toDouble(), t)) // base ISO reached -> faster shutter
+        }
+        if (iso > isoCap) iso = isoCap.toDouble()
+        return ExposurePlan(true, t.toLong(), iso.toInt(), 0)
+    }
+
+    private fun aeConverged(r: CaptureResult?): Boolean {
+        val ae = r?.get(CaptureResult.CONTROL_AE_STATE) ?: return true
+        return ae == CaptureResult.CONTROL_AE_STATE_CONVERGED || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+            ae == CaptureResult.CONTROL_AE_STATE_LOCKED
+    }
+
+    /** True while the live meter reading is settled, i.e. a photo taken now gets a correct exposure. */
+    val meterReady: Boolean get() = aeConverged(lastResult)
+
+    /** Waits for the first auto white balance, then locks it for the whole sphere. */
+    suspend fun prepare() {
+        awbLocked = false
         startRepeating()
         val t0 = SystemClock.elapsedRealtime()
         delay(400)
         while (SystemClock.elapsedRealtime() - t0 < 3000) {
             val r = lastResult
-            val ae = r?.get(CaptureResult.CONTROL_AE_STATE)
-            val af = r?.get(CaptureResult.CONTROL_AF_STATE)
-            val aeOk = ae == CaptureResult.CONTROL_AE_STATE_CONVERGED || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
-                ae == CaptureResult.CONTROL_AE_STATE_LOCKED
-            val afOk = af == null || af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
-                af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || af == CaptureResult.CONTROL_AF_STATE_INACTIVE ||
-                af == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED
-            if (aeOk && afOk) break
+            val awb = r?.get(CaptureResult.CONTROL_AWB_STATE)
+            if (aeConverged(r) && (awb == null || awb == CaptureResult.CONTROL_AWB_STATE_CONVERGED)) break
             delay(50)
         }
-        val r = lastResult
-        val aeExp = r?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L
-        val aeIso = r?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100
-        val boost = r?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
-        val focus: Float? = when (settings.focusMode) {
-            FocusMode.AUTO_LOCK -> r?.get(CaptureResult.LENS_FOCUS_DISTANCE)
-            FocusMode.INFINITY -> 0f
-            FocusMode.HYPERFOCAL -> setup.hyperfocalDiopters
-        }
+        awbLocked = true
+        startRepeating()
+        delay(200)
+    }
 
-        val lock = if (setup.manualSensor) {
-            val isoMin = setup.isoRange.lower
-            val isoMax = min(setup.maxAnalogIso, setup.isoRange.upper).coerceAtLeast(isoMin)
-            val expMin = setup.exposureRange.lower
-            val expMax = setup.exposureRange.upper
-            if (settings.exposureMode == ExposureMode.MANUAL) {
-                LockedExposure(
-                    true, settings.manualExposureNs.coerceIn(expMin, expMax),
-                    settings.manualIso.coerceIn(setup.isoRange.lower, setup.isoRange.upper), focus, 0
-                )
-            } else {
-                val brightness = aeExp.toDouble() * aeIso * (boost / 100.0) * 2.0.pow(settings.evCompensation.toDouble())
-                val tMax = min(settings.maxExposureNs, expMax).toDouble()
-                var t = tMax
-                var iso = brightness / t
-                if (iso < isoMin) {
-                    iso = isoMin.toDouble()
-                    t = max(brightness / isoMin, expMin.toDouble())
-                }
-                if (iso > isoMax) iso = isoMax.toDouble() // too dark: accept underexposure rather than a slow shutter
-                LockedExposure(true, t.toLong(), iso.toInt(), focus, 0)
+    /**
+     * Takes one photo: autofocus on the current view (unless a fixed focus is set), meter the view,
+     * capture a full-sensor JPEG with the planned exposure, then release focus again.
+     */
+    suspend fun takePhoto(): CapturedFrame {
+        if (device == null || session == null || reader == null) throw IllegalStateException("Camera not open")
+        val autoFocus = fixedFocus == null && setup.afAvailable
+        if (autoFocus) {
+            sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START)
+            val t0 = SystemClock.elapsedRealtime()
+            delay(60)
+            while (SystemClock.elapsedRealtime() - t0 < 1500) {
+                val af = lastResult?.get(CaptureResult.CONTROL_AF_STATE)
+                if (af == null || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                ) break
+                delay(30)
             }
-        } else {
-            val steps = (settings.evCompensation / setup.aeCompStep).toInt()
-                .coerceIn(setup.aeCompRange.lower, setup.aeCompRange.upper)
-            LockedExposure(false, aeExp, aeIso, focus, steps)
         }
-        locked = lock
-        startRepeating()
-        delay(350)
-        return lock
-    }
-
-    fun relock(lock: LockedExposure) {
-        locked = lock
-        startRepeating()
-    }
-
-    /** Takes one full-sensor JPEG with the locked settings. The callback runs on the camera thread. */
-    fun capture(callback: (CapturedFrame) -> Unit, onError: (String) -> Unit) {
-        val dev = device ?: return onError("Camera not open")
-        val s = session ?: return onError("No session")
-        val r = reader ?: return onError("No reader")
-        onFrame = callback
-        val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-        b.addTarget(r.surface)
-        previewSurface?.let { b.addTarget(it) }
-        applyCommon(b, still = true)
         try {
+            // let the meter settle on this view (it keeps running while focusing)
+            val t1 = SystemClock.elapsedRealtime()
+            while (!aeConverged(lastResult) && SystemClock.elapsedRealtime() - t1 < 800) delay(30)
+            val plan = planExposure()
+            return withTimeout(6000) { captureStill(plan) }
+        } finally {
+            if (autoFocus) sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            startRepeating()
+        }
+    }
+
+    private suspend fun captureStill(plan: ExposurePlan?): CapturedFrame = suspendCancellableCoroutine { cont ->
+        val dev = device
+        val s = session
+        val r = reader
+        if (dev == null || s == null || r == null) {
+            cont.resumeWithException(IllegalStateException("Camera not open"))
+            return@suspendCancellableCoroutine
+        }
+        onFrame = { f -> if (cont.isActive) cont.resume(f) }
+        try {
+            val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            b.addTarget(r.surface)
+            previewSurface?.let { b.addTarget(it) }
+            applyCommon(b, still = true, plan = plan)
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
                     started[timestamp] = SystemClock.elapsedRealtimeNanos()
@@ -463,11 +552,11 @@ class CameraController(private val context: Context) {
                     tryDeliver(ts)
                 }
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                    onError("Capture failed (${failure.reason})")
+                    if (cont.isActive) cont.resumeWithException(IllegalStateException("Capture failed (${failure.reason})"))
                 }
             }, handler)
         } catch (e: Exception) {
-            onError(e.message ?: "capture error")
+            if (cont.isActive) cont.resumeWithException(e)
         }
     }
 
@@ -479,10 +568,11 @@ class CameraController(private val context: Context) {
         val frame = CapturedFrame(
             jpeg = bytes,
             sensorTimestampNs = ts,
-            exposureNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: (locked?.exposureNs ?: 0L),
-            iso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: (locked?.iso ?: 0),
+            exposureNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
+            iso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
             rollingSkewNs = res.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L,
             startedRealtimeNs = startedAt,
+            focusDiopters = res.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f,
         )
         onFrame?.invoke(frame)
     }

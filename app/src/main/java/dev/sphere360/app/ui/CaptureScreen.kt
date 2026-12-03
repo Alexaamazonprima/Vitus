@@ -194,7 +194,7 @@ fun CaptureScreen(mode: CaptureMode, onFinished: (sessionId: String) -> Unit, on
                 TextButton(
                     onClick = { finishing = true; engine.persist(SessionStore.STATUS_CAPTURED); onFinished(engine.sessionId) },
                     modifier = Modifier.align(Alignment.CenterHorizontally)
-                ) { Text("Stop here and stitch what I have", color = Color.White.copy(alpha = 0.85f)) }
+                ) { Text("Stop here and use what I have", color = Color.White.copy(alpha = 0.85f)) }
             }
         }
 

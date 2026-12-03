@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -22,6 +23,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -34,33 +38,31 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.sphere360.app.capture.CameraController
 import dev.sphere360.app.data.AppSettings
 import dev.sphere360.app.data.DeviceProfile
 import dev.sphere360.app.data.ExposureMode
+import dev.sphere360.app.data.ExposureStops
 import dev.sphere360.app.data.FocusMode
 import dev.sphere360.app.data.ResolutionMode
 import dev.sphere360.app.data.SettingsRepository
+import dev.sphere360.app.diag.Diagnostics
 import dev.sphere360.app.flavor.Flavor
+import android.widget.Toast
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
-
-private val SHUTTERS = listOf(
-    10_000_000L to "1/100 s (recommended, flicker-free at 50 Hz)",
-    8_000_000L to "1/125 s",
-    6_250_000L to "1/160 s",
-    5_000_000L to "1/200 s",
-    4_000_000L to "1/250 s",
-    2_000_000L to "1/500 s",
-    1_000_000L to "1/1000 s",
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,6 +83,25 @@ fun SettingsScreen(onBack: () -> Unit, onShowPermissions: () -> Unit) {
     }
     val maxWidth = remember { DeviceProfile.maxOutputWidth(ctx) }
     fun upd(t: (AppSettings) -> AppSettings) = repo.update(t)
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var report by remember { mutableStateOf<String?>(null) }
+    report?.let { r ->
+        AlertDialog(
+            onDismissRequest = { report = null },
+            title = { Text("Diagnostics") },
+            text = {
+                Text(
+                    r, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { clipboard.setText(AnnotatedString(r)); report = null }) { Text("Copy") }
+            },
+            dismissButton = { TextButton(onClick = { report = null }) { Text("Close") } }
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -92,29 +113,69 @@ fun SettingsScreen(onBack: () -> Unit, onShowPermissions: () -> Unit) {
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState())) {
             Section("Exposure")
-            ChoiceRow(
-                "Exposure mode",
-                listOf(ExposureMode.AUTO_LOW_ISO to "Auto – lowest ISO", ExposureMode.MANUAL to "Manual ISO & shutter"),
-                s.exposureMode
-            ) { v -> upd { it.copy(exposureMode = v) } }
-            if (s.exposureMode == ExposureMode.AUTO_LOW_ISO) {
-                ChoiceRow("Slowest shutter allowed", SHUTTERS, s.maxExposureNs) { v -> upd { it.copy(maxExposureNs = v) } }
-                SliderRow(
-                    "Exposure compensation", "%+.1f EV".format(s.evCompensation), s.evCompensation, -2f, 2f, 11
-                ) { v -> upd { it.copy(evCompensation = (v * 3).roundToInt() / 3f) } }
-            } else {
-                ChoiceRow("Shutter", SHUTTERS, s.manualExposureNs) { v -> upd { it.copy(manualExposureNs = v) } }
-                ChoiceRow(
-                    "ISO", listOf(50, 64, 80, 100, 125, 160, 200, 320, 400, 640, 800, 1600, 3200).map { it to "ISO $it" },
-                    s.manualIso
-                ) { v -> upd { it.copy(manualIso = v) } }
+            Text(
+                "Every photo is metered on its own, so the sky and the ground are both exposed well; " +
+                    "the stitcher evens the photos out and merges them.",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                val modes = listOf(ExposureMode.AUTO to "Automatic", ExposureMode.LIMITS to "Limits", ExposureMode.MANUAL to "Manual")
+                modes.forEachIndexed { i, (m, label) ->
+                    SegmentedButton(
+                        selected = s.exposureMode == m,
+                        onClick = { upd { it.copy(exposureMode = m) } },
+                        shape = SegmentedButtonDefaults.itemShape(index = i, count = modes.size),
+                    ) { Text(label) }
+                }
+            }
+            when (s.exposureMode) {
+                ExposureMode.AUTO -> {
+                    Hint(
+                        "Lowest possible ISO, shutter never slower than 1/100 s. When the ISO is already at its " +
+                            "minimum (50), the shutter simply gets faster instead."
+                    )
+                    EvSlider(s.evCompensation) { v -> upd { it.copy(evCompensation = v) } }
+                }
+                ExposureMode.LIMITS -> {
+                    val isoStops = ExposureStops.iso
+                    StopSlider(
+                        "Maximum ISO", isoStops.map { "ISO $it" }, ExposureStops.nearestIsoIndex(s.maxIso)
+                    ) { i -> upd { it.copy(maxIso = isoStops[i]) } }
+                    val sh = ExposureStops.shutterNs
+                    StopSlider(
+                        "Slowest shutter speed", sh.map { ExposureStops.shutterLabel(it) },
+                        ExposureStops.nearestShutterIndex(s.maxExposureNs)
+                    ) { i -> upd { it.copy(maxExposureNs = sh[i]) } }
+                    Hint(
+                        "The app stays at the lowest ISO and only raises it (up to your maximum) when the shutter " +
+                            "would otherwise have to be slower than your limit. In bright light at ISO 50 it uses a faster " +
+                            "shutter. Faster limit = sharper handheld photos, but more ISO noise in the dark."
+                    )
+                    EvSlider(s.evCompensation) { v -> upd { it.copy(evCompensation = v) } }
+                }
+                ExposureMode.MANUAL -> {
+                    val sh = ExposureStops.shutterNs
+                    StopSlider(
+                        "Shutter speed", sh.map { ExposureStops.shutterLabel(it) },
+                        ExposureStops.nearestShutterIndex(s.manualExposureNs)
+                    ) { i -> upd { it.copy(manualExposureNs = sh[i]) } }
+                    val isoStops = ExposureStops.iso
+                    StopSlider(
+                        "ISO", isoStops.map { "ISO $it" }, ExposureStops.nearestIsoIndex(s.manualIso)
+                    ) { i -> upd { it.copy(manualIso = isoStops[i]) } }
+                    Hint(
+                        "Every photo uses exactly these values – the sky and the ground are not balanced per photo. " +
+                            "The preview shows the result live."
+                    )
+                }
             }
             ChoiceRow(
                 "Focus",
                 listOf(
-                    FocusMode.AUTO_LOCK to "Autofocus once, then lock",
-                    FocusMode.HYPERFOCAL to "Hyperfocal (sharp from ~2 m to ∞)",
-                    FocusMode.INFINITY to "Infinity (landscapes)",
+                    FocusMode.AUTO_EACH to "Autofocus before every photo (recommended)",
+                    FocusMode.HYPERFOCAL to "Fixed: hyperfocal (sharp from ~2 m to ∞)",
+                    FocusMode.INFINITY to "Fixed: infinity (landscapes)",
                 ),
                 s.focusMode
             ) { v -> upd { it.copy(focusMode = v) } }
@@ -178,6 +239,23 @@ fun SettingsScreen(onBack: () -> Unit, onShowPermissions: () -> Unit) {
             Section("Help")
             ClickRow("Show the capture tutorial again") { upd { it.copy(tutorialSeen = false) } }
             ClickRow("Permissions & battery settings") { onShowPermissions() }
+
+            Section("Diagnostics")
+            Hint("If stitching fails or the app closes, the reason is recorded here. Copy the report and send it along with your bug report.")
+            ClickRow("Show diagnostics report") {
+                scope.launch { report = withContext(Dispatchers.IO) { Diagnostics.report(ctx) } }
+            }
+            ClickRow("Copy diagnostics report") {
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) { Diagnostics.report(ctx) }
+                    clipboard.setText(AnnotatedString(r))
+                    Toast.makeText(ctx, "Report copied", Toast.LENGTH_SHORT).show()
+                }
+            }
+            ClickRow("Clear diagnostics") {
+                Diagnostics.clear(ctx)
+                Toast.makeText(ctx, "Diagnostics cleared", Toast.LENGTH_SHORT).show()
+            }
             if (cameraInfo.isNotEmpty()) {
                 Text(
                     "Camera: $cameraInfo" + (if (DeviceProfile.isXiaomi15) "\nDevice profile: Xiaomi 15 (Light Fusion 900)" else "") +
@@ -187,6 +265,45 @@ fun SettingsScreen(onBack: () -> Unit, onShowPermissions: () -> Unit) {
                 )
             }
             Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+@Composable
+private fun Hint(text: String) {
+    Text(
+        text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+    )
+}
+
+@Composable
+private fun EvSlider(value: Float, onChange: (Float) -> Unit) {
+    SliderRow("Exposure compensation", "%+.1f EV".format(value), value, -2f, 2f, 11) { v ->
+        onChange((v * 3).roundToInt() / 3f)
+    }
+}
+
+/** A slider over discrete stops (ISO values, shutter speeds); the label follows the thumb while dragging. */
+@Composable
+private fun StopSlider(title: String, labels: List<String>, index: Int, onChange: (Int) -> Unit) {
+    var local by remember(index) { mutableFloatStateOf(index.toFloat()) }
+    val shown = labels[local.roundToInt().coerceIn(0, labels.size - 1)]
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Row {
+            Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            Text(shown, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        }
+        Slider(
+            value = local,
+            onValueChange = { local = it },
+            onValueChangeFinished = { onChange(local.roundToInt().coerceIn(0, labels.size - 1)) },
+            valueRange = 0f..(labels.size - 1).toFloat(),
+            steps = (labels.size - 2).coerceAtLeast(0),
+        )
+        Row {
+            Text(labels.first(), style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+            Text(labels.last(), style = MaterialTheme.typography.labelSmall)
         }
     }
 }

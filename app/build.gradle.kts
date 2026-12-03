@@ -15,8 +15,8 @@ android {
         applicationId = "dev.sphere360.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         // Xiaomi 15 / every current flagship is arm64 only. Keeps the APK small (OpenCV ships 4 ABIs).
         ndk { abiFilters += listOf("arm64-v8a") }
     }

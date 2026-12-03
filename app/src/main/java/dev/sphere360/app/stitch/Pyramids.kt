@@ -3,7 +3,9 @@ package dev.sphere360.app.stitch
 import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.Scalar
+import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
+import kotlin.math.max
 import kotlin.math.min
 
 object Pyramids {
@@ -68,5 +70,38 @@ object Pyramids {
         imgs.forEach { it.release() }
         ws.forEach { it.release() }
         return est
+    }
+
+    /**
+     * Same result as [pushPullFill] for the purpose of blending (valid pixels unchanged, invalid ones a smooth
+     * extrapolation) but the extrapolation is computed at 1/[factor] resolution: a fraction of the memory and
+     * time for the very wide pole frames.
+     */
+    fun pushPullFillFast(img: Mat, valid: Mat, factor: Int = 4): Mat {
+        if (min(img.cols(), img.rows()) < 16 * factor) return pushPullFill(img, valid)
+        val sw = max(1, img.cols() / factor).toDouble()
+        val sh = max(1, img.rows() / factor).toDouble()
+        val v3 = merge3(valid)
+        val pre = Mat()
+        Core.multiply(img, v3, pre)
+        v3.release()
+        val preS = Mat()
+        Imgproc.resize(pre, preS, Size(sw, sh), 0.0, 0.0, Imgproc.INTER_AREA)
+        val vS = Mat()
+        Imgproc.resize(valid, vS, Size(sw, sh), 0.0, 0.0, Imgproc.INTER_AREA)
+        val avgS = divideByWeight(preS, vS)
+        preS.release()
+        val estS = pushPullFill(avgS, vS)
+        avgS.release(); vS.release()
+        val est = Mat()
+        Imgproc.resize(estS, est, img.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+        estS.release()
+        val inv = Mat()
+        valid.convertTo(inv, -1, -1.0, 1.0) // 1 - valid
+        val inv3 = merge3(inv)
+        Core.multiply(est, inv3, est)
+        Core.add(pre, est, pre)
+        inv.release(); inv3.release(); est.release()
+        return pre
     }
 }

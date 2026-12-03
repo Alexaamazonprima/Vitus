@@ -23,24 +23,39 @@ class BundleAdjuster(
     private val sigmaPriorRad: Double = Math.toRadians(1.5),
     private val huberSigma: Double = 3.0,
     private val refineIntrinsics: Boolean = true,
+    /**
+     * Per-frame log focal-length scale priors (focus breathing: refocusing every photo changes the focal
+     * length by up to ~1 %). null = all frames share one focal length.
+     */
+    private val scalePriors: DoubleArray? = null,
+    private val scaleSigma: Double = 0.003,
 ) {
     class Match(val i: Int, val j: Int, val ui: Double, val vi: Double, val uj: Double, val vj: Double, val pair: Int)
 
     val rotations: Array<Quat> = priors.copyOf()
+    /** Log focal scale per frame (0 = the shared focal length). */
+    val scales: DoubleArray = scalePriors?.copyOf() ?: DoubleArray(n)
     val camera: CamModel get() = cam
     var finalRmsPx = 0.0
         private set
     var iterationsRun = 0
         private set
 
-    private val nParams = 3 * n + if (refineIntrinsics) 2 else 0
+    private val perFrame = scalePriors != null
     private val idxF = 3 * n
     private val idxK = 3 * n + 1
+    private val idxS0 = 3 * n + if (refineIntrinsics) 2 else 0
+    private val nParams = idxS0 + if (perFrame) n else 0
+    private val priorK1 = cam.k1
+    private val priorF = cam.f
+
+    /** Camera model of frame [k] including its own focal scale. */
+    fun cameraFor(k: Int): CamModel = cam.copy(f = cam.f * exp(scales[k]))
 
     fun solve(matches: List<Match>, maxIter: Int = 60): Boolean {
         if (matches.isEmpty()) return false
         var lambda = 1e-3
-        var cost = evaluate(matches, null, null)
+        var cost = evaluate(matches, rotations, cam, scales)
         for (iter in 0 until maxIter) {
             iterationsRun = iter + 1
             val h = DoubleArray(nParams * nParams)
@@ -59,10 +74,12 @@ class BundleAdjuster(
                 val trialCam = if (refineIntrinsics) {
                     cam.copy(f = cam.f * exp(delta[idxF].coerceIn(-0.2, 0.2)), k1 = (cam.k1 + delta[idxK]).coerceIn(-0.6, 0.6))
                 } else cam
-                val newCost = evaluate(matches, trialRot, trialCam)
+                val trialS = if (perFrame) DoubleArray(n) { k -> (scales[k] + delta[idxS0 + k]).coerceIn(-0.04, 0.04) } else scales
+                val newCost = evaluate(matches, trialRot, trialCam, trialS)
                 if (newCost < cost) {
                     val rel = (cost - newCost) / cost
                     for (k in 0 until n) rotations[k] = trialRot[k]
+                    if (perFrame) for (k in 0 until n) scales[k] = trialS[k]
                     cam = trialCam
                     cost = newCost
                     lambda = maxOf(lambda / 3, 1e-9)
@@ -81,7 +98,7 @@ class BundleAdjuster(
     private fun finish(matches: List<Match>): Boolean {
         var s = 0.0
         for (m in matches) {
-            val e = residualPx(m, rotations, cam)
+            val e = residualPx(m)
             s += e * e
         }
         finalRmsPx = sqrt(s / matches.size)
@@ -89,10 +106,10 @@ class BundleAdjuster(
     }
 
     /** Angular residual of one match converted to pixels. */
-    fun residualPx(m: Match, rots: Array<Quat> = rotations, c: CamModel = cam): Double {
-        val a = rots[m.i].toMat() * c.pixelToRay(m.ui, m.vi)
-        val b = rots[m.j].toMat() * c.pixelToRay(m.uj, m.vj)
-        return (a - b).norm() * c.f
+    fun residualPx(m: Match): Double {
+        val a = rotations[m.i].toMat() * cam.pixelToRay(m.ui, m.vi, cam.f * exp(scales[m.i]), cam.k1)
+        val b = rotations[m.j].toMat() * cam.pixelToRay(m.uj, m.vj, cam.f * exp(scales[m.j]), cam.k1)
+        return (a - b).norm() * cam.f
     }
 
     private fun huberWeight(r: Double): Double = if (r <= huberSigma) 1.0 else huberSigma / r
@@ -100,15 +117,14 @@ class BundleAdjuster(
     private fun huberCost(r: Double): Double =
         if (r <= huberSigma) 0.5 * r * r else huberSigma * (r - 0.5 * huberSigma)
 
-    private fun evaluate(matches: List<Match>, rotsIn: Array<Quat>?, camIn: CamModel?): Double {
-        val rots = rotsIn ?: rotations
-        val c = camIn ?: cam
+    private fun evaluate(matches: List<Match>, rots: Array<Quat>, c: CamModel, s: DoubleArray): Double {
         val mats = Array(n) { rots[it].toMat() }
+        val fk = DoubleArray(n) { c.f * exp(s[it]) }
         val scale = c.f / sigmaPx
         var cost = 0.0
         for (m in matches) {
-            val a = mats[m.i] * c.pixelToRay(m.ui, m.vi)
-            val b = mats[m.j] * c.pixelToRay(m.uj, m.vj)
+            val a = mats[m.i] * c.pixelToRay(m.ui, m.vi, fk[m.i], c.k1)
+            val b = mats[m.j] * c.pixelToRay(m.uj, m.vj, fk[m.j], c.k1)
             cost += huberCost((a - b).norm() * scale)
         }
         for (k in 0 until n) {
@@ -120,24 +136,33 @@ class BundleAdjuster(
             val ef = kotlin.math.ln(c.f / priorF) / 0.15
             cost += 0.5 * ek * ek + 0.5 * ef * ef
         }
+        if (perFrame) {
+            val sp = scalePriors!!
+            for (k in 0 until n) {
+                val e = (s[k] - sp[k]) / scaleSigma
+                cost += 0.5 * e * e
+            }
+        }
         return cost
     }
 
-    private val priorK1 = cam.k1
-
     private fun buildNormalEquations(matches: List<Match>, h: DoubleArray, g: DoubleArray) {
         val mats = Array(n) { rotations[it].toMat() }
+        val fk = DoubleArray(n) { cam.f * exp(scales[it]) }
         val scale = cam.f / sigmaPx
         val hF = 1e-4      // relative step for log-focal
         val hK = 1e-4
-        val fP = cam.f * exp(hF)
-        val fM = cam.f * exp(-hF)
-        // per residual: 3 rows, columns: [i(3), j(3), f, k]
-        val cols = IntArray(8)
-        val jac = Array(3) { DoubleArray(8) }
+        val eP = exp(hF)
+        val eM = exp(-hF)
+        val needF = refineIntrinsics || perFrame
+        // per residual: 3 rows; columns: [i(3), j(3), f, k, s_i, s_j]
+        val cols = IntArray(10)
+        val jac = Array(3) { DoubleArray(10) }
         for (m in matches) {
-            val rayA = cam.pixelToRay(m.ui, m.vi)
-            val rayB = cam.pixelToRay(m.uj, m.vj)
+            val fi = fk[m.i]
+            val fj = fk[m.j]
+            val rayA = cam.pixelToRay(m.ui, m.vi, fi, cam.k1)
+            val rayB = cam.pixelToRay(m.uj, m.vj, fj, cam.k1)
             val a = mats[m.i] * rayA
             val b = mats[m.j] * rayB
             val r = (a - b) * scale
@@ -152,17 +177,23 @@ class BundleAdjuster(
             }
             var nc = 6
             for (c in 0..2) { cols[c] = 3 * m.i + c; cols[3 + c] = 3 * m.j + c }
-            if (refineIntrinsics) {
-                val dAf = (cam.pixelToRay(m.ui, m.vi, fP, cam.k1) - cam.pixelToRay(m.ui, m.vi, fM, cam.k1)) * (1.0 / (2 * hF))
-                val dBf = (cam.pixelToRay(m.uj, m.vj, fP, cam.k1) - cam.pixelToRay(m.uj, m.vj, fM, cam.k1)) * (1.0 / (2 * hF))
-                val dAk = (cam.pixelToRay(m.ui, m.vi, cam.f, cam.k1 + hK) - cam.pixelToRay(m.ui, m.vi, cam.f, cam.k1 - hK)) * (1.0 / (2 * hK))
-                val dBk = (cam.pixelToRay(m.uj, m.vj, cam.f, cam.k1 + hK) - cam.pixelToRay(m.uj, m.vj, cam.f, cam.k1 - hK)) * (1.0 / (2 * hK))
-                val jf = (mats[m.i] * dAf - mats[m.j] * dBf) * scale
-                val jk = (mats[m.i] * dAk - mats[m.j] * dBk) * scale
-                jac[0][6] = jf.x; jac[1][6] = jf.y; jac[2][6] = jf.z
-                jac[0][7] = jk.x; jac[1][7] = jk.y; jac[2][7] = jk.z
-                cols[6] = idxF; cols[7] = idxK
-                nc = 8
+            if (needF) {
+                val dAf = (cam.pixelToRay(m.ui, m.vi, fi * eP, cam.k1) - cam.pixelToRay(m.ui, m.vi, fi * eM, cam.k1)) * (1.0 / (2 * hF))
+                val dBf = (cam.pixelToRay(m.uj, m.vj, fj * eP, cam.k1) - cam.pixelToRay(m.uj, m.vj, fj * eM, cam.k1)) * (1.0 / (2 * hF))
+                val ja = mats[m.i] * dAf * scale
+                val jb = mats[m.j] * dBf * scale
+                if (refineIntrinsics) {
+                    val dAk = (cam.pixelToRay(m.ui, m.vi, fi, cam.k1 + hK) - cam.pixelToRay(m.ui, m.vi, fi, cam.k1 - hK)) * (1.0 / (2 * hK))
+                    val dBk = (cam.pixelToRay(m.uj, m.vj, fj, cam.k1 + hK) - cam.pixelToRay(m.uj, m.vj, fj, cam.k1 - hK)) * (1.0 / (2 * hK))
+                    val jk = (mats[m.i] * dAk - mats[m.j] * dBk) * scale
+                    val jf = ja - jb
+                    jac[0][nc] = jf.x; jac[1][nc] = jf.y; jac[2][nc] = jf.z; cols[nc] = idxF; nc++
+                    jac[0][nc] = jk.x; jac[1][nc] = jk.y; jac[2][nc] = jk.z; cols[nc] = idxK; nc++
+                }
+                if (perFrame) {
+                    jac[0][nc] = ja.x; jac[1][nc] = ja.y; jac[2][nc] = ja.z; cols[nc] = idxS0 + m.i; nc++
+                    jac[0][nc] = -jb.x; jac[1][nc] = -jb.y; jac[2][nc] = -jb.z; cols[nc] = idxS0 + m.j; nc++
+                }
             }
             val rv = doubleArrayOf(r.x, r.y, r.z)
             for (p in 0 until nc) {
@@ -196,9 +227,16 @@ class BundleAdjuster(
             h[idxF * nParams + idxF] += iF
             g[idxF] += kotlin.math.ln(cam.f / priorF) * iF
         }
+        if (perFrame) {
+            val sp = scalePriors!!
+            val iS = 1.0 / (scaleSigma * scaleSigma)
+            for (k in 0 until n) {
+                val p = idxS0 + k
+                h[p * nParams + p] += iS
+                g[p] += (scales[k] - sp[k]) * iS
+            }
+        }
     }
-
-    private val priorF = cam.f
 
     /** Per-pair RMS error in pixels, used to drop a pair whose matches were wrong. */
     fun pairRms(matches: List<Match>): Map<Int, Double> {

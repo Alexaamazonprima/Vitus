@@ -147,7 +147,7 @@ fun HomeScreen(
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("${pending.size} capture(s) not stitched yet", style = MaterialTheme.typography.titleSmall)
-                            Text("e.g. the app was closed while stitching", style = MaterialTheme.typography.bodySmall)
+                            Text("Saved for later, or a stitch that didn't finish", style = MaterialTheme.typography.bodySmall)
                         }
                         TextButton(onClick = {
                             pending.forEach { ProcessingService.enqueue(ctx, it.id) }

@@ -52,9 +52,11 @@
             </intent-filter>
         </activity>
 
+        <!-- Own process: a crash or out-of-memory kill while stitching can never take the app down. -->
         <service
             android:name=".processing.ProcessingService"
             android:exported="false"
+            android:process=":stitch"
             android:foregroundServiceType="dataSync|mediaProcessing" />
 
         <provider
