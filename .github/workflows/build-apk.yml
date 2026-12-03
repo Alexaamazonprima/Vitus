@@ -32,12 +32,26 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # Keeps the auto-generated debug key between runs so updates install over the old version.
-      - name: Cache debug signing key
+      # Keeps one signing key between runs so updates install over the old version.
+      # (GitHub drops caches that are unused for 7 days – for a key that never changes, add the
+      # KEYSTORE_BASE64 / SIGNING_* repository secrets above.)
+      - name: Cache signing key
+        id: keycache
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: sphere360-debug-keystore-v1
+          path: ~/sphere360-signing/debug.keystore
+          key: sphere360-signing-key-v2
+
+      - name: Create signing key (first run only)
+        if: steps.keycache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/sphere360-signing
+          keytool -genkeypair -keystore ~/sphere360-signing/debug.keystore -storetype PKCS12 \
+            -storepass android -keypass android -alias androiddebugkey \
+            -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 36500
+
+      - name: Use the cached key
+        run: echo "DEBUG_KEYSTORE_PATH=$HOME/sphere360-signing/debug.keystore" >> "$GITHUB_ENV"
 
       - name: Restore release keystore
         if: env.KEYSTORE_BASE64 != ''

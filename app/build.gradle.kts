@@ -22,6 +22,15 @@ android {
     }
 
     signingConfigs {
+        // CI keeps one generated key between builds (see the workflow), so updates install over each other.
+        System.getenv("DEBUG_KEYSTORE_PATH")?.let { path ->
+            getByName("debug") {
+                storeFile = file(path)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
         if (signingKeystore != null) {
             create("release") {
                 storeFile = file(signingKeystore)
